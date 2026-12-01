@@ -20,6 +20,7 @@ Runs completely without GPUs, live vLLM/vLLM-Omni servers, or ``vllm`` imports.
 from __future__ import annotations
 
 import base64
+import json
 from unittest.mock import MagicMock, patch
 
 import msgpack
@@ -35,6 +36,7 @@ from rlinf.workers.rollout.nccl_wte_sender import (
 from rlinf.workers.rollout.vllm.vllm_http_worker import VllmHttpRolloutWorker
 from rlinf.workers.rollout.vllm_omni.vllm_omni_rollout_worker import (
     VllmOmniHTTPClient,
+    VllmOmniRolloutWorker,
     _pack_tensor,
     _unpack_tensors,
     _VllmOmniWTEWeightTarget,
@@ -146,6 +148,36 @@ def test_vllm_omni_http_client_inherits_wte_and_msgpack_roundtrip() -> None:
 
     out = cli.batch_step({"mode": "policy_inference", "x": torch.zeros(2, 3)})
     assert np.array_equal(out["model_actions"], expected_actions)
+
+
+@pytest.mark.parametrize(
+    ("options", "expected_backend"),
+    [({"weight_transfer_backend": "nccl"}, "nccl"), ({}, "ipc")],
+    ids=["explicit-nccl", "default-ipc"],
+)
+def test_vllm_omni_auto_launch_weight_transfer_backend(
+    options: dict[str, str], expected_backend: str
+) -> None:
+    worker = object.__new__(VllmOmniRolloutWorker)
+    worker._omni_cfg = OmegaConf.create({"auto_launch": True, **options})
+    worker.model_cfg = OmegaConf.create({"model_path": "pi05"})
+    worker._server_url = "http://127.0.0.1:8100"
+    worker._rank = 0
+    worker._ipc_device_index = 0
+    worker._timeout = 1.0
+
+    # Stop at the first HTTP request, after the launcher and client are configured.
+    with (
+        patch.object(ManagedHttpServerLauncher, "start", autospec=True),
+        patch("requests.Session.get", side_effect=ConnectionError("offline")),
+        pytest.raises(ConnectionError, match="offline"),
+    ):
+        worker.init_worker()
+
+    command = worker._launcher.cfg.command
+    config = json.loads(command[command.index("--weight-transfer-config") + 1])
+    assert config["backend"] == expected_backend
+    assert worker._client.wte_backend == expected_backend
 
 
 def test_vllm_omni_weight_target_filters_value_head() -> None:
