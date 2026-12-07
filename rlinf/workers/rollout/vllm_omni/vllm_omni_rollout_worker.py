@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import random
 import uuid
 from dataclasses import dataclass
@@ -259,6 +260,7 @@ class VllmOmniRolloutWorker(Worker):
         return self.collect_transitions and not self.enable_prefix
 
     def init_worker(self) -> None:
+        wte_backend = str(self._omni_cfg.get("weight_transfer_backend", "ipc"))
         self._launcher = None
         if bool(self._omni_cfg.get("auto_launch", False)):
             import os
@@ -287,7 +289,9 @@ class VllmOmniRolloutWorker(Worker):
             if deploy_cfg:
                 cmd.extend(["--deploy-config", str(deploy_cfg)])
             else:
-                cmd.extend(["--weight-transfer-config", '{"backend":"ipc"}'])
+                cmd.extend(
+                    ["--weight-transfer-config", json.dumps({"backend": wte_backend})]
+                )
             log_dir = str(self._omni_cfg.get("server_log_dir", "/tmp/rlinf_omni_servers"))
             self._launcher = ManagedHttpServerLauncher(
                 ManagedServerConfig(
@@ -302,7 +306,6 @@ class VllmOmniRolloutWorker(Worker):
             )
             self._launcher.start(wait_ready=True)
 
-        wte_backend = str(self._omni_cfg.get("weight_transfer_backend", "ipc"))
         nccl_lib_path = self._omni_cfg.get("nccl_lib_path", None)
         self._client = VllmOmniHTTPClient(
             self._server_url,
