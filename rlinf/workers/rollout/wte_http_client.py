@@ -32,6 +32,7 @@ import logging
 import os
 import pickle
 import signal
+import socket
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -226,6 +227,8 @@ class WteHttpClient:
         lora_name: Optional[str] = None,
         device_index: Optional[int] = None,
         is_checkpoint_format: bool = True,
+        *,
+        update_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Push tensors over CUDA IPC WTE (base weights and #70513 LoRA)."""
         del is_checkpoint_format
@@ -242,30 +245,39 @@ class WteHttpClient:
         )
         dev_idx = self.device_index if device_index is None else device_index
         ipc_payload, live_tensors = _encode_cuda_ipc_handles(prefixed, device_index=dev_idx)
+        if update_id is not None:
+            ipc_payload["update_id"] = update_id
         try:
             return self._post("/update_weights", {"update_info": ipc_payload})
         finally:
             del live_tensors
 
-    def update_weights_nccl(self, tensors: dict[str, torch.Tensor]) -> list[Any]:
+    def update_weights_nccl(
+        self, tensors: dict[str, torch.Tensor], *, update_id: Optional[str] = None
+    ) -> list[Any]:
         """Push tensors over cross-node NCCL WTE via :class:`NcclWteSender`."""
         if not tensors:
             return []
         self.ensure_wte_initialized()
         assert self._nccl_sender is not None
-        return self._nccl_sender.broadcast_tensors(tensors, [self])
+        return self._nccl_sender.broadcast_tensors(tensors, [self], update_id=update_id)
 
     def update_weights(
         self,
         tensors: dict[str, torch.Tensor],
         lora_name: Optional[str] = None,
         device_index: Optional[int] = None,
+        *,
+        update_id: Optional[str] = None,
     ) -> Any:
-        """Dispatch tensor transfer to the configured WTE backend (``ipc`` or ``nccl``)."""
+        """Send weights over IPC or NCCL for the active update session.
+
+        Pass the same ``update_id`` used to start a named session.
+        """
         if self.wte_backend == "nccl":
-            return self.update_weights_nccl(tensors)
+            return self.update_weights_nccl(tensors, update_id=update_id)
         return self.update_weights_ipc(
-            tensors, lora_name=lora_name, device_index=device_index
+            tensors, lora_name=lora_name, device_index=device_index, update_id=update_id
         )
 
     def update_lora_weights_http(
@@ -395,7 +407,9 @@ class ManagedHttpServerLauncher:
 
     def __init__(self, cfg: ManagedServerConfig) -> None:
         self.cfg = cfg
-        self.base_url = f"http://{cfg.host}:{cfg.port}"
+        host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(cfg.host, cfg.host)
+        authority = f"[{host}]" if ":" in host else host
+        self.base_url = f"http://{authority}:{cfg.port}"
         self.client = WteHttpClient(self.base_url)
         self._proc: Optional[subprocess.Popen] = None
         self._log_file: Optional[Any] = None
@@ -418,29 +432,46 @@ class ManagedHttpServerLauncher:
         if self._proc is not None and self._proc.poll() is None:
             return self.client
 
-        stdout_target: Any = subprocess.DEVNULL
-        if self.cfg.log_path:
-            os.makedirs(os.path.dirname(self.cfg.log_path), exist_ok=True)
-            self._log_file = open(self.cfg.log_path, "ab")
-            stdout_target = self._log_file
+        self.stop()
+        try:
+            for family, socket_type, protocol, _, address in socket.getaddrinfo(
+                self.cfg.host, self.cfg.port, type=socket.SOCK_STREAM
+            ):
+                with socket.socket(family, socket_type, protocol) as listener:
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    try:
+                        listener.bind(address)
+                    except OSError as exc:
+                        raise OSError(
+                            f"Cannot bind managed server at {self.base_url}: {exc}"
+                        ) from exc
 
-        logger.info(
-            "ManagedHttpServerLauncher: starting server on GPU %s (%s): %s",
-            self.cfg.gpu_ids,
-            self.base_url,
-            " ".join(self.cfg.command),
-        )
-        self._proc = subprocess.Popen(
-            self.cfg.command,
-            env=self._build_env(),
-            stdout=stdout_target,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        self.client._wte_initialized = False
+            stdout_target: Any = subprocess.DEVNULL
+            if self.cfg.log_path:
+                os.makedirs(os.path.dirname(self.cfg.log_path), exist_ok=True)
+                self._log_file = open(self.cfg.log_path, "ab")
+                stdout_target = self._log_file
 
-        if wait_ready:
-            self.wait_ready()
+            logger.info(
+                "ManagedHttpServerLauncher: starting server on GPU %s (%s): %s",
+                self.cfg.gpu_ids,
+                self.base_url,
+                " ".join(self.cfg.command),
+            )
+            self._proc = subprocess.Popen(
+                self.cfg.command,
+                env=self._build_env(),
+                stdout=stdout_target,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            self.client._wte_initialized = False
+
+            if wait_ready:
+                self.wait_ready()
+        except BaseException:
+            self.stop()
+            raise
         return self.client
 
     def wait_ready(self) -> None:
