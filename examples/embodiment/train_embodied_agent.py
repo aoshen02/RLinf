@@ -161,6 +161,10 @@ def main(cfg) -> None:
         from rlinf.workers.rollout.phyai import PhyAIRolloutWorker
 
         rollout_worker_cls = PhyAIRolloutWorker
+    elif rollout_backend == "vllm_omni":
+        from rlinf.workers.rollout.vllm_omni import VllmOmniRolloutWorker
+
+        rollout_worker_cls = VllmOmniRolloutWorker
     elif rollout_backend == "huggingface" and cfg.algorithm.loss_type == "supermimic":
         from rlinf.workers.rollout.hf.supermimic_rollout_worker import (
             SuperMimicRolloutWorker,
@@ -172,7 +176,17 @@ def main(cfg) -> None:
             MultiStepRolloutWorker,
         )
 
-        rollout_worker_cls = MultiStepRolloutWorker
+        if (
+            cfg.algorithm.loss_type == "embodied_art"
+            and cfg.actor.model.model_type == "openpi"
+        ):
+            from rlinf.workers.rollout.hf.art_huggingface_worker import (
+                ARTMultiStepRolloutWorker,
+            )
+
+            rollout_worker_cls = ARTMultiStepRolloutWorker
+        else:
+            rollout_worker_cls = MultiStepRolloutWorker
     else:
         raise ValueError(
             "Expected rollout.rollout_backend 'huggingface' or 'phyai' for "

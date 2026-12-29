@@ -20,6 +20,7 @@ from typing import Any, Callable, Optional, Union
 import gym
 import numpy as np
 
+from rlinf.envs.sim.libero.art_state import object_state
 from rlinf.envs.sim.libero.utils import import_libero_module
 from rlinf.envs.venv import (
     BaseVectorEnv,
@@ -88,8 +89,30 @@ def _worker(
                 _encode_obs(obs[k], buffer[k])
         return None
 
+    import fcntl as _fcntl
+    import os as _os
+
+    def _libero_egl_lock():
+        if _os.environ.get("RLINF_LIBERO_EGL_LOCK", "1") != "1":
+            return None
+        dev = _os.environ.get("MUJOCO_EGL_DEVICE_ID", _os.environ.get("CUDA_VISIBLE_DEVICES", "0")).split(",")[0]
+        f = open(f"/tmp/rlinf_libero_egl_gpu{dev}.lock", "w")
+        _fcntl.flock(f, _fcntl.LOCK_EX)
+        return f
+
+    def _libero_egl_unlock(f):
+        if f is not None:
+            _fcntl.flock(f, _fcntl.LOCK_UN)
+            f.close()
+
     parent.close()
-    env = env_fn_wrapper.data()
+    _lf = _libero_egl_lock()
+    try:
+        env = env_fn_wrapper.data()
+    finally:
+        _libero_egl_unlock(_lf)
+    _needs_egl_reset_lock = True
+    _needs_egl_step_lock = True
     # Reset settling steps must not advance LIBERO-Mem subgoals.
     track_subgoals = False
     try:
@@ -100,7 +123,15 @@ def _worker(
                 p.close()
                 break
             if cmd == "step":
-                env_return = env.step(data)
+                if _needs_egl_step_lock:
+                    _lf = _libero_egl_lock()
+                    try:
+                        env_return = env.step(data)
+                    finally:
+                        _libero_egl_unlock(_lf)
+                    _needs_egl_step_lock = False
+                else:
+                    env_return = env.step(data)
                 if is_libero_mem and track_subgoals:
                     obs, reward, _done, info = env_return
                     progress = _update_subgoal_progress(env)
@@ -116,7 +147,15 @@ def _worker(
                 p.send(env_return)
             elif cmd == "reset":
                 track_subgoals = False
-                retval = env.reset(**data)
+                if _needs_egl_reset_lock:
+                    _lf = _libero_egl_lock()
+                    try:
+                        retval = env.reset(**data)
+                    finally:
+                        _libero_egl_unlock(_lf)
+                    _needs_egl_reset_lock = False
+                else:
+                    retval = env.reset(**data)
                 reset_returns_info = (
                     isinstance(retval, (tuple, list))
                     and len(retval) == 2
@@ -155,15 +194,23 @@ def _worker(
                 p.send(env.get_segmentation_of_interest(data))
             elif cmd == "get_sim_state":
                 p.send(env.get_sim_state())
+            elif cmd == "object_state":
+                p.send(object_state(env))
             elif cmd == "set_init_state":
                 obs = env.set_init_state(data)
                 p.send(obs)
             elif cmd == "reconfigure":
                 OffScreenRenderEnv = import_libero_module("envs").OffScreenRenderEnv
-                env.close()
-                seed = data.pop("seed")
-                env = OffScreenRenderEnv(**data)
-                env.seed(seed)
+                _lf = _libero_egl_lock()
+                try:
+                    env.close()
+                    seed = data.pop("seed")
+                    env = OffScreenRenderEnv(**data)
+                    env.seed(seed)
+                finally:
+                    _libero_egl_unlock(_lf)
+                _needs_egl_reset_lock = True
+                _needs_egl_step_lock = True
                 track_subgoals = False
                 p.send(None)
             elif cmd == "reset_memory_progress":
@@ -311,3 +358,9 @@ class ReconfigureSubprocEnv(SubprocVectorEnv):
             self.workers[i].parent_remote.send(["set_camera_rendering", enabled])
         for i in id:
             self.workers[i].parent_remote.recv()
+
+    def object_states(self) -> list[dict]:
+        """Read the task-object state of every subprocess."""
+        for worker in self.workers:
+            worker.parent_remote.send(["object_state", None])
+        return [worker.parent_remote.recv() for worker in self.workers]
