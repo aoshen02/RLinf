@@ -48,10 +48,10 @@ vLLM 使用 ``rollout.pause_mode: in_place`` 时，暂停的请求在权重更�
 
    * - 能力项
      - SGLang（``server``）
-     - vLLM 0.34.0（``server``，CUDA 13）
+     - vLLM 0.36.0（``server``，CUDA 13）
    * - **安装命令**
      - ``rlinf install agentic``\ （含 ``sglang_router``）
-     - ``rlinf install agentic --engine vllm --vllm 0.34.0``
+     - ``rlinf install agentic --engine vllm --vllm 0.36.0``
    * - **Actor 后端**
      - Megatron 或 FSDP
      - FSDP（``algorithm.kl_beta: 0``、``algorithm.reinpp_kl_beta: 0``）
@@ -91,7 +91,7 @@ vLLM 使用 ``rollout.pause_mode: in_place`` 时，暂停的请求在权重更�
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=localhost:8000
 
-在 CUDA 13 上使用 vLLM 0.34.0 时，``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` 从上述基础配置 ``train_qwen2.5_fsdp_async_session_server.yaml`` 继承 GPU 分配、模型和数据路径以及检索服务地址。
+在 CUDA 13 上使用 vLLM 0.36.0 时，``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` 从上述基础配置 ``train_qwen2.5_fsdp_async_session_server.yaml`` 继承 GPU 分配、模型和数据路径以及检索服务地址。
 
 先在基础配置中将 ``rollout.model.model_path`` 和 ``data.train_data_paths`` 里的 ``/path/to/...`` 占位符分别替换为模型目录和训练文件路径。将 ``tools.search.server_addr`` 设为检索服务地址（如 ``localhost:8000``），再启动训练。
 

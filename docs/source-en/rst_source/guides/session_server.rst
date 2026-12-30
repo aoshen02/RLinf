@@ -48,10 +48,10 @@ Backend Support
 
    * - Capability
      - SGLang (``server``)
-     - vLLM 0.34.0 (``server``, CUDA 13)
+     - vLLM 0.36.0 (``server``, CUDA 13)
    * - **Install**
      - ``rlinf install agentic`` (includes ``sglang_router``)
-     - ``rlinf install agentic --engine vllm --vllm 0.34.0``
+     - ``rlinf install agentic --engine vllm --vllm 0.36.0``
    * - **Actor backend**
      - Megatron or FSDP
      - FSDP (``algorithm.kl_beta: 0``, ``algorithm.reinpp_kl_beta: 0``)
@@ -91,7 +91,7 @@ For a single-node 8-GPU run without multi-node Ray setup, use ``examples/agent/s
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=localhost:8000
 
-For vLLM 0.34.0 on CUDA 13, ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` inherits the GPU placement, paths, and retrieval server address from ``train_qwen2.5_fsdp_async_session_server.yaml``.
+For vLLM 0.36.0 on CUDA 13, ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_vllm.yaml`` inherits the GPU placement, paths, and retrieval server address from ``train_qwen2.5_fsdp_async_session_server.yaml``.
 
 In the base YAML, replace the ``/path/to/...`` placeholders in ``rollout.model.model_path`` and ``data.train_data_paths`` with the model directory and training file paths. Set ``tools.search.server_addr`` to the retrieval server address (for example, ``localhost:8000``), then launch training.
 

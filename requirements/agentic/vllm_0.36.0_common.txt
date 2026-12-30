@@ -1,4 +1,4 @@
-# vllm 0.34.0 dependencies shared across CUDA lines.
+# vllm 0.36.0 dependencies shared across CUDA lines.
 # The torch family is left out: install.sh pins torch 2.14.0 via pyproject.toml.
 aiohttp>=3.14.4
 anthropic>=0.71.0
@@ -7,7 +7,7 @@ cachetools
 cbor2
 certifi>=2026.10.19
 cloudpickle
-compressed-tensors==0.17.0
+compressed-tensors==0.20.1
 depyf==0.20.0
 einops
 fastapi[standard]>=0.133.0,<0.137.0
@@ -61,7 +61,7 @@ tokenizers>=0.23.3
 # torchvision: vllm is installed --no-deps; version comes from pyproject.toml's override.
 torchvision
 tqdm
-transformers==5.19.0
+transformers==5.27.1
 typing_extensions>=4.10
 watchfiles
-xgrammar==0.2.8; platform_machine == "x86_64" or platform_machine == "aarch64" or platform_machine == "arm64" or platform_machine == "s390x" or platform_machine == "ppc64le"
+xgrammar==0.2.9; platform_machine == "x86_64" or platform_machine == "aarch64" or platform_machine == "arm64" or platform_machine == "s390x" or platform_machine == "ppc64le"
