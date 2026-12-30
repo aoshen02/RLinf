@@ -428,7 +428,7 @@ def create_rollout_weight_syncer(
         # receive weights through vLLM's native Weight Transfer Engine
         # (disaggregated NCCL broadcast or collocated CUDA IPC).
         if backend_type == "server":
-            from rlinf.workers.rollout.vllm.wte.fsdp import WteWeightSyncer
+            from rlinf.workers.rollout.vllm.wte import WteWeightSyncer
 
             vllm_cfg = rollout.get("vllm") or {}
             return WteWeightSyncer(

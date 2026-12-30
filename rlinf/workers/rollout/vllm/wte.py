@@ -24,28 +24,13 @@ from __future__ import annotations
 
 import socket
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 import requests
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor
-from vllm.distributed.weight_transfer.base import (
-    ParamMeta,
-    Replicate,
-    Shard,
-    WeightSource,
-    WeightTransferUpdatePayload,
-    _dtensor_layout,
-    _is_member,
-)
-from vllm.distributed.weight_transfer.clients import _json_safe_update_payload
-from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
-from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
-from vllm.distributed.weight_transfer.m2n_trainer import M2NTrainerInitInfo
-from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
 
 from rlinf.hybrid_engines.weight_syncer.bucket_syncer import iter_named_tensor_buckets
 from rlinf.scheduler import Worker, WorkerAddress
@@ -56,19 +41,19 @@ if TYPE_CHECKING:
     from rlinf.utils.placement import ModelParallelComponentPlacement
 
 
-def _find_free_port() -> int:
+def _resolve_rendezvous_endpoint() -> tuple[str, int]:
+    worker = Worker.current_worker
+    if worker is not None:
+        return str(worker.worker_info.node_ip), int(worker.acquire_free_port())
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return int(sock.getsockname()[1])
+        sock.bind(("127.0.0.1", 0))
+        return "127.0.0.1", int(sock.getsockname()[1])
 
 
-def _get_local_ip() -> str:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("8.8.8.8", 80))
-            return sock.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
+def _get_trainer_factory() -> Any:
+    from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
+
+    return WeightTransferTrainerFactory
 
 
 class MultiHTTPWeightSyncClient:
@@ -106,7 +91,7 @@ class MultiHTTPWeightSyncClient:
             f"{self.urls[idx]}/{path}", json=payload, timeout=self.timeout
         )
         resp.raise_for_status()
-        return resp.json()
+        return resp.json() if resp.content else {}
 
     def _post_all(
         self, path: str, payloads: list[dict[str, Any] | None]
@@ -117,6 +102,13 @@ class MultiHTTPWeightSyncClient:
             self._pool.submit(self._post_one, i, path, payloads[i])
             for i in range(len(self.urls))
         ]
+        done, pending = wait(futs, return_when=FIRST_EXCEPTION)
+        for fut in done:
+            exc = fut.exception()
+            if exc is not None:
+                for p in pending:
+                    p.cancel()
+                raise exc
         return [f.result() for f in futs]
 
     def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
@@ -143,7 +135,9 @@ class MultiHTTPWeightSyncClient:
     def start_weight_update(self) -> None:
         self._post_all("start_weight_update", [None] * len(self.urls))
 
-    def update_weights(self, update_info: WeightTransferUpdatePayload) -> None:
+    def update_weights(self, update_info: Any) -> None:
+        from vllm.distributed.weight_transfer.clients import _json_safe_update_payload
+
         safe = {"update_info": _json_safe_update_payload(update_info)}
         self._post_all("update_weights", [safe] * len(self.urls))
 
@@ -158,7 +152,9 @@ class MultiHTTPWeightSyncClient:
             body["weight_version"] = ver
         if baseline is not None:
             body["baseline"] = baseline
-        results = self._post_all("finish_weight_update", [body or None] * len(self.urls))
+        results = self._post_all(
+            "finish_weight_update", [body or None] * len(self.urls)
+        )
         if baseline is not None:
             for url, result in zip(self.urls, results):
                 if not result.get("match", True):
@@ -175,12 +171,12 @@ class MultiHTTPWeightSyncClient:
             sess.close()
 
 
-class FSDPWeightSource(WeightSource):
+class FSDPWeightSource:
     """RLinf ``WeightSource`` combining batched FSDP2 gathers with zero-gather M2N."""
 
     def __init__(
         self,
-        state_dict: dict[str, torch.Tensor | DTensor],
+        state_dict: dict[str, Any],
         param_names: list[str],
         *,
         rank: int,
@@ -189,7 +185,6 @@ class FSDPWeightSource(WeightSource):
         sync_dtype: torch.dtype | None = None,
         discard_non_sender: bool = False,
         is_sender: bool = True,
-        owners_override: dict[str, tuple[int, ...]] | None = None,
     ) -> None:
         self._state_dict = state_dict
         self._rank = rank
@@ -198,20 +193,13 @@ class FSDPWeightSource(WeightSource):
         self._sync_dtype = sync_dtype
         self._discard_non_sender = discard_non_sender
         self._is_sender = is_sender
-        self._owners_override = owners_override or {}
-        has_visual = any("visual." in k for k in param_names if k in state_dict)
-        self._key_pairs: list[tuple[str, str]] = []
-        for raw_name in sorted(param_names):
-            if "_extra_state" in raw_name or raw_name not in state_dict:
-                continue
-            wire_name = (
-                "model." + raw_name[len("model.language_model.") :]
-                if has_visual and raw_name.startswith("model.language_model.")
-                else raw_name
-            )
-            self._key_pairs.append((raw_name, wire_name))
+        self._names = [
+            name
+            for name in sorted(param_names)
+            if "_extra_state" not in name and name in state_dict
+        ]
 
-    def bind(self, state_dict: dict[str, torch.Tensor | DTensor]) -> None:
+    def bind(self, state_dict: dict[str, Any]) -> None:
         self._state_dict = state_dict
 
     def _wire_dtype(self, dtype: torch.dtype) -> torch.dtype:
@@ -220,23 +208,21 @@ class FSDPWeightSource(WeightSource):
         return dtype
 
     @cached_property
-    def metadata(self) -> list[ParamMeta]:
-        metas: list[ParamMeta] = []
-        for raw_name, wire_name in self._key_pairs:
-            p = self._state_dict[raw_name]
+    def metadata(self) -> list[Any]:
+        from vllm.distributed.weight_transfer.base import ParamMeta, _dtensor_layout
+
+        metas: list[Any] = []
+        for name in self._names:
+            p = self._state_dict[name]
             dtype = self._wire_dtype(p.dtype)
-            if wire_name in self._owners_override:
-                owners = self._owners_override[wire_name]
-                metas.append(ParamMeta(wire_name, dtype, tuple(p.shape), owners=owners))
-                continue
             layout = _dtensor_layout(p)
             if layout is None:
-                metas.append(ParamMeta(wire_name, dtype, tuple(p.shape)))
+                metas.append(ParamMeta(name, dtype, tuple(p.shape)))
             else:
                 owners, mesh_shape, placements = layout
                 metas.append(
                     ParamMeta(
-                        wire_name,
+                        name,
                         dtype,
                         tuple(p.shape),
                         owners=owners,
@@ -246,18 +232,23 @@ class FSDPWeightSource(WeightSource):
                 )
         return metas
 
-    def _is_owned(self, raw_name: str, wire_name: str) -> bool:
-        owners = self._owners_override.get(wire_name)
-        if owners is not None:
-            return self._rank in owners
-        return _is_member(self._state_dict[raw_name])
+    def owned_names(self, rank: int) -> list[str]:
+        return [m.name for m in self.metadata if m.owners is None or rank in m.owners]
+
+    def implements_iter_full(self) -> bool:
+        return True
+
+    def implements_iter_local(self) -> bool:
+        return True
 
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+        from vllm.distributed.weight_transfer.base import _is_member
+
         # Reuse RLinf's batched FSDP2 all-gather (~22 ms vs ~95 ms per-tensor full_tensor).
         items = [
-            (wire_name, self._state_dict[raw_name])
-            for raw_name, wire_name in self._key_pairs
-            if self._is_owned(raw_name, wire_name)
+            (name, self._state_dict[name])
+            for name in self._names
+            if _is_member(self._state_dict[name])
         ]
         if not items:
             return
@@ -279,16 +270,28 @@ class FSDPWeightSource(WeightSource):
             yield from bucket.items()
 
     def iter_local(self) -> Iterator[tuple[str, torch.Tensor]]:
+        from vllm.distributed.weight_transfer.base import (
+            _dtensor_layout,
+            _is_member,
+            materialize_full_tensor,
+        )
+
         # Zero-gather path for nccl_m2n: yield local FSDP shards directly.
-        for raw_name, wire_name in self._key_pairs:
-            if not self._is_owned(raw_name, wire_name):
+        for name in self._names:
+            p = self._state_dict[name]
+            if not _is_member(p):
                 continue
-            p = self._state_dict[raw_name]
-            local = p.to_local() if isinstance(p, DTensor) else p
+            layout = _dtensor_layout(p)
+            if layout is None:
+                local = p
+            elif layout[2] is None:
+                local = materialize_full_tensor(p)
+            else:
+                local = p.to_local()
             target_dtype = self._wire_dtype(local.dtype)
             if local.dtype != target_dtype or local.device != self._device:
                 local = local.to(device=self._device, dtype=target_dtype)
-            yield wire_name, local
+            yield name, local
 
 
 class WteWeightSyncer:
@@ -319,25 +322,23 @@ class WteWeightSyncer:
         self._packed = packed
         self._engine: Any = None
         self._source: FSDPWeightSource | None = None
+        self._client: MultiHTTPWeightSyncClient | None = None
 
-        manager = ConnectionManager.get_proxy()
-        num_instances = placement.rollout_num_model_instances
-        urls: list[str] = []
-        for instance in range(num_instances):
-            receiver = placement.rollout_model_instance_entry_process_rank(instance)
-            name = WorkerAddress(group_name, receiver).get_name()
-            url = manager.get_http_endpoint(name)
-            if not url:
-                raise RuntimeError(f"No vLLM endpoint registered for {name}")
-            urls.append(url)
-        self._urls = urls
-        self._client = MultiHTTPWeightSyncClient(
-            urls, workers_per_server=placement.rollout_gpus_per_process
-        )
+        if rank == 0:
+            manager = ConnectionManager.get_proxy()
+            urls: list[str] = []
+            for instance in range(placement.rollout_num_model_instances):
+                receiver = placement.rollout_model_instance_entry_process_rank(instance)
+                name = WorkerAddress(group_name, receiver).get_name()
+                url = manager.get_http_endpoint(name)
+                if not url:
+                    raise RuntimeError(f"No vLLM endpoint registered for {name}")
+                urls.append(url)
+            self._client = MultiHTTPWeightSyncClient(
+                urls, workers_per_server=placement.rollout_gpus_per_process
+            )
 
-    def _ensure_initialized(
-        self, state_dict: dict[str, torch.Tensor | DTensor]
-    ) -> None:
+    def _ensure_initialized(self, state_dict: dict[str, Any]) -> None:
         if self._engine is not None:
             return
         actor_world = self._placement.actor_world_size
@@ -354,18 +355,34 @@ class WteWeightSyncer:
             is_sender=(self._rank == 0),
         )
         if self._backend == "ipc":
+            from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
+
             init_info: Any = IPCTrainerInitInfo(
                 rank=self._rank,
                 packed=self._packed,
                 packed_buffer_size_bytes=self._bucket_size,
             )
         else:
-            addr_port = [_get_local_ip(), _find_free_port()] if self._rank == 0 else [None, None]
+            addr_port: list[Any] = (
+                list(_resolve_rendezvous_endpoint())
+                if self._rank == 0
+                else [None, None]
+            )
             if dist.is_initialized() and dist.get_world_size() > 1:
                 dist.broadcast_object_list(addr_port, src=0)
             master_addr, master_port = str(addr_port[0]), int(addr_port[1])
             if self._backend == "nccl_m2n":
-                dp_size = rollout_world // rollout_tp
+                from vllm.distributed.weight_transfer.m2n_trainer import (
+                    M2NTrainerInitInfo,
+                )
+
+                dp_size = self._placement.rollout_num_model_instances
+                if dp_size * rollout_tp != rollout_world:
+                    raise ValueError(
+                        "nccl_m2n requires rollout_pipeline_parallel_size=1 "
+                        f"(got rollout_world={rollout_world}, "
+                        f"instances={dp_size}, tp={rollout_tp})."
+                    )
                 init_info = M2NTrainerInitInfo(
                     master_address=master_addr,
                     master_port=master_port,
@@ -375,6 +392,10 @@ class WteWeightSyncer:
                     rank=self._rank,
                 )
             elif self._backend == "nccl":
+                from vllm.distributed.weight_transfer.nccl_engine import (
+                    NCCLTrainerInitInfo,
+                )
+
                 init_info = NCCLTrainerInitInfo(
                     master_address=master_addr,
                     master_port=master_port,
@@ -387,7 +408,7 @@ class WteWeightSyncer:
             else:
                 raise ValueError(f"Unsupported WTE backend: {self._backend!r}")
 
-        self._engine = WeightTransferTrainerFactory.trainer_init(
+        self._engine = _get_trainer_factory().trainer_init(
             init_info, client=self._client, source=self._source
         )
 
@@ -400,36 +421,35 @@ class WteWeightSyncer:
         """Stream one sharded FSDP checkpoint to vLLM via upstream WTE."""
         if version is None:
             raise ValueError("Expected the target rollout version")
-        self._client.set_next_version(version)
+        if self._client is not None:
+            self._client.set_next_version(version)
         first_init = self._engine is None
-        self._ensure_initialized(state_dict)
-        assert self._source is not None and self._engine is not None
-        if first_init and self._backend == "nccl_m2n":
-            # M2NTrainerWeightTransferEngine.trainer_init runs the initial sync.
-            return
-        self._source.bind(state_dict)
-        self._engine.send_weights()
+        try:
+            self._ensure_initialized(state_dict)
+            assert self._source is not None and self._engine is not None
+            _ = self._source.metadata
+            if first_init and self._backend == "nccl_m2n":
+                # M2NTrainerWeightTransferEngine.trainer_init runs the initial sync.
+                return
+            self._source.bind(state_dict)
+            self._engine.send_weights()
+        finally:
+            if self._source is not None:
+                self._source.bind({})
 
     def close(self) -> None:
         """Release the upstream WTE engine and HTTP client."""
         try:
             if self._engine is not None:
-                if self._rank == 0:
-                    try:
-                        self._client.shutdown_weight_transfer_engine()
-                    except Exception:
-                        pass
                 self._engine.shutdown()
         finally:
             self._engine = None
-            self._client.close()
+            if self._client is not None:
+                self._client.close()
 
 
-# Suppress unused import lint if callers import Replicate/Shard from here.
 __all__ = [
     "FSDPWeightSource",
     "MultiHTTPWeightSyncClient",
-    "Replicate",
-    "Shard",
     "WteWeightSyncer",
 ]

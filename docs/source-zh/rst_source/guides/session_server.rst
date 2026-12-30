@@ -130,9 +130,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 
 暂停、恢复与权重同步等控制调用不经过 Router，由 Rollout Worker 协调暂停窗口，权重直接从 Actor 同步到各推理引擎。
 
-vLLM 训推分离时，RLinf 按完整的 Rollout 实例分配发送任务，每个实例由一个 FSDP Actor rank 负责。每个发送端建立独立的 NCCL 通信组，把全部权重逐桶广播给所负责实例的所有模型 rank。所有 FSDP rank 都参与权重聚合和错误检查，包括没有分到实例的 rank。
-
-例如，2 个 Actor rank 更新 3 个 TP=2 的实例时，Actor 0 负责实例 0 和 1，Actor 1 同时更新实例 2。每个实例的两个 TP rank 接收同一次广播。只有一个实例时，仍由 Actor 0 发送。
+vLLM 训推分离时，RLinf 直接委托上游 vLLM 的 ``WeightTransferTrainerFactory`` 完成权重同步，由 Actor rank 0 统一驱动所有 Rollout 实例的 HTTP 控制面。默认 ``nccl`` 后端（``rollout.vllm.weight_transfer_backend``）在 FSDP rank 间合并聚合权重并在共享 NCCL 通信组中结合 ``use_load_plan=true`` 打包广播；设为 ``nccl_m2n`` 时所有 Actor rank 直接跨网重分片发送本地 FSDP 分片，无需 all-gather（要求 ``pipeline_parallel_size=1`` 且 ``NCCL_CUMEM_ENABLE=1``）。单机共置部署使用 ``ipc`` 后端。
 
 .. note::
 
@@ -228,7 +226,7 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
 
 - **网络访问控制（SGLang）：** Rollout 引擎监听 ``0.0.0.0`` 供跨节点 Router 访问。非本机请求仅放行 ``/generate``、``/health``、``/server_info`` 与 ``/model_info``，其余控制接口直接返回 HTTP 403（回环地址不受限）。
 
-- **网络访问控制（vLLM）：** 单机只监听回环地址，多机 NCCL 部署时各服务监听本机 Ray 节点 IP，按 TCP 对端 IP 控制访问。本机请求不受限，暂停或恢复生成、查询权重版本仅限本机操作。所有远端主机都能访问 ``/v1/completions``，每个服务只接受负责该实例的 Actor rank 所在节点发来的远程权重更新。
+- **网络访问控制（vLLM）：** 单机只监听回环地址，多机 NCCL/M2N 部署时各服务监听本机 Ray 节点 IP，按 TCP 对端 IP 控制访问。本机请求不受限，暂停或恢复生成、查询权重版本仅限本机操作。所有远端主机都能访问 ``/v1/completions``，每个服务仅接受 Actor rank 0 所在节点发来的远程 WTE 控制请求。
 
 - **空闲连接保活：** 客户端必须先于服务端关闭空闲连接；配置校验会检查 ``keep_alive_s`` 与 ``engine_keep_alive_s``，通常保持默认值即可。
 

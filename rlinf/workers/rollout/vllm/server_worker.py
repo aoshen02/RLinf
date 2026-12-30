@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from omegaconf import DictConfig, OmegaConf
@@ -194,7 +195,15 @@ class VLLMServerWorker(Worker):
         cluster: Cluster,
     ) -> None:
         """Allow disaggregated NCCL or single-node 1:1 collocated IPC."""
+        wte_backend = OmegaConf.select(
+            cfg, "rollout.vllm.weight_transfer_backend", default=None
+        ) or ("nccl" if placement.is_disaggregated else "ipc")
         if placement.is_collocated:
+            if wte_backend != "ipc":
+                raise ValueError(
+                    "Collocated vLLM placement only supports "
+                    f"rollout.vllm.weight_transfer_backend='ipc', got {wte_backend!r}."
+                )
             if (
                 cluster.num_nodes != 1
                 or placement.rollout_num_model_instances != placement.actor_world_size
@@ -214,6 +223,29 @@ class VLLMServerWorker(Worker):
                 "the current placement mode is "
                 f"{placement.placement_mode.name}."
             )
+        else:
+            if wte_backend == "ipc":
+                raise ValueError(
+                    "Disaggregated vLLM placement requires "
+                    "rollout.vllm.weight_transfer_backend in ('nccl', 'nccl_m2n'), "
+                    "got 'ipc'."
+                )
+            if (
+                wte_backend == "nccl_m2n"
+                and cfg.rollout.get("pipeline_parallel_size", 1) != 1
+            ):
+                raise ValueError(
+                    "rollout.vllm.weight_transfer_backend='nccl_m2n' requires "
+                    "rollout.pipeline_parallel_size=1."
+                )
+            if (
+                wte_backend == "nccl_m2n"
+                and os.environ.get("NCCL_CUMEM_ENABLE", "0") == "0"
+            ):
+                raise ValueError(
+                    "rollout.vllm.weight_transfer_backend='nccl_m2n' requires "
+                    "NCCL_CUMEM_ENABLE=1 (RLinf defaults NCCL_CUMEM_ENABLE to 0)."
+                )
         if cfg.rollout.get("pause_mode") == "in_place":
             get_logger().warning(
                 "With rollout.pause_mode=in_place, vLLM resumes in-flight requests "
