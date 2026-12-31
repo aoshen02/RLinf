@@ -276,7 +276,42 @@ class FSDPWeightSource:
             materialize_full_tensor,
         )
 
-        # Zero-gather path for nccl_m2n: yield local FSDP shards directly.
+        # Zero-gather path for nccl_m2n: yield local FSDP shards directly,
+        # batching same-device dtype casts into bucket-bounded flat buffers.
+        pending: list[tuple[str, torch.Tensor, torch.dtype, bool]] = []
+        cast_bytes = 0
+
+        def _flush(
+            chunk: list[tuple[str, torch.Tensor, torch.dtype, bool]],
+        ) -> Iterator[tuple[str, torch.Tensor]]:
+            by_dtype: dict[torch.dtype, list[int]] = {}
+            for idx, (_, tensor, target_dtype, needs_batch_cast) in enumerate(chunk):
+                if needs_batch_cast:
+                    by_dtype.setdefault(target_dtype, []).append(idx)
+            casted: dict[int, torch.Tensor] = {}
+            for target_dtype, indices in by_dtype.items():
+                total_elems = sum(chunk[i][1].numel() for i in indices)
+                flat = torch.empty(total_elems, dtype=target_dtype, device=self._device)
+                dst_views: list[torch.Tensor] = []
+                src_tensors: list[torch.Tensor] = []
+                offset = 0
+                for i in indices:
+                    src = chunk[i][1]
+                    n = src.numel()
+                    view = flat.narrow(0, offset, n).view(src.shape)
+                    offset += n
+                    dst_views.append(view)
+                    src_tensors.append(src)
+                    casted[i] = view
+                torch._foreach_copy_(dst_views, src_tensors)
+            for idx, (name, tensor, target_dtype, needs_batch_cast) in enumerate(chunk):
+                if needs_batch_cast:
+                    yield name, casted[idx]
+                elif tensor.dtype != target_dtype or tensor.device != self._device:
+                    yield name, tensor.to(device=self._device, dtype=target_dtype)
+                else:
+                    yield name, tensor
+
         for name in self._names:
             p = self._state_dict[name]
             if not _is_member(p):
@@ -289,9 +324,24 @@ class FSDPWeightSource:
             else:
                 local = p.to_local()
             target_dtype = self._wire_dtype(local.dtype)
-            if local.dtype != target_dtype or local.device != self._device:
-                local = local.to(device=self._device, dtype=target_dtype)
-            yield name, local
+            needs_batch_cast = (
+                local.device == self._device
+                and local.dtype != target_dtype
+                and local.numel() > 0
+            )
+            item_bytes = local.numel() * target_dtype.itemsize if needs_batch_cast else 0
+            if pending and needs_batch_cast and cast_bytes + item_bytes > self._bucket_size:
+                yield from _flush(pending)
+                pending.clear()
+                cast_bytes = 0
+            pending.append((name, local, target_dtype, needs_batch_cast))
+            cast_bytes += item_bytes
+            if cast_bytes >= self._bucket_size:
+                yield from _flush(pending)
+                pending.clear()
+                cast_bytes = 0
+        if pending:
+            yield from _flush(pending)
 
 
 class WteWeightSyncer:

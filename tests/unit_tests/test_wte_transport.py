@@ -114,6 +114,36 @@ def test_fsdp_weight_source_preserves_vlm_names_and_casts() -> None:
     assert torch.equal(local_items[0][1], torch.ones((2, 3), dtype=torch.bfloat16))
 
 
+def test_fsdp_weight_source_iter_local_batched_cast_chunks() -> None:
+    _require_vllm_wte()
+    non_contig = torch.arange(12, dtype=torch.float32).view(3, 4).t()
+    sd = {
+        "a.weight": torch.linspace(-2.0, 2.0, 16, dtype=torch.float32).view(4, 4),
+        "b.non_contig": non_contig,
+        "c.already_bf16": torch.ones((2, 2), dtype=torch.bfloat16) * 3.0,
+        "d.int_buf": torch.tensor([1, 2, 3], dtype=torch.int64),
+        "e.weight": torch.full((4, 4), -0.5, dtype=torch.float32),
+    }
+    # Force multiple chunks (each 4x4 bf16 tensor is 32 bytes).
+    src = FSDPWeightSource(
+        sd,
+        list(sd.keys()),
+        rank=0,
+        device=torch.device("cpu"),
+        bucket_size=40,
+        sync_dtype=torch.bfloat16,
+    )
+    out = dict(src.iter_local())
+    assert list(out.keys()) == sorted(sd.keys())
+    assert out["a.weight"].dtype == torch.bfloat16
+    assert torch.equal(out["a.weight"], sd["a.weight"].to(torch.bfloat16))
+    assert out["b.non_contig"].is_contiguous()
+    assert torch.equal(out["b.non_contig"], non_contig.to(torch.bfloat16))
+    assert out["c.already_bf16"] is sd["c.already_bf16"]
+    assert out["d.int_buf"] is sd["d.int_buf"]
+    assert torch.equal(out["e.weight"], sd["e.weight"].to(torch.bfloat16))
+
+
 def test_fsdp_weight_source_discard_non_sender() -> None:
     _require_vllm_wte()
     src = FSDPWeightSource(
